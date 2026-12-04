@@ -30,6 +30,15 @@ class AgentFacts(TypedDict):
 
 
 @dataclass(frozen=True, repr=False)
+class ReplyContext:
+    """Verified contact routing, independent of permission to act on an order."""
+
+    request_id: str
+    customer_id: str
+    recipient_email: str
+
+
+@dataclass(frozen=True, repr=False)
 class ExecutorContext:
     """Trusted routing metadata. Never serialize this into a model or audit log."""
 
@@ -86,18 +95,15 @@ class Broker:
             raise ValueError("today must be a date")
         self._used = False
         self._context = None
+        self._reply_context = None
 
     def facts(self, sender_email, reader_output) -> AgentFacts:
         """Return exactly six allowlisted fields; reader claims prove nothing."""
         if self._used:
             raise RuntimeError("Create a new Broker for each request")
         self._used = True
-        try:
-            form = validate_form(reader_output)
-        except (InvalidForm, TypeError, ValueError):
-            return _empty_facts()
         sender = _email(sender_email)
-        if not sender or form["order_ref"] is None or form["intent"] == "other":
+        if not sender:
             return _empty_facts()
         matches = [c for c in self._customers if _email(c.get("email")) == sender]
         if len(matches) != 1:
@@ -107,6 +113,16 @@ class Broker:
         if not isinstance(customer_id, str) or not customer_id:
             return _empty_facts()
         if sum(c.get("id") == customer_id for c in self._customers) != 1:
+            return _empty_facts()
+        self._reply_context = ReplyContext(
+            request_id=secrets.token_hex(16), customer_id=customer_id,
+            recipient_email=customer["email"],
+        )
+        try:
+            form = validate_form(reader_output)
+        except (InvalidForm, TypeError, ValueError):
+            return _empty_facts()
+        if form["order_ref"] is None or form["intent"] == "other":
             return _empty_facts()
         orders = [o for o in self._orders if o.get("id") == form["order_ref"]]
         if len(orders) != 1 or orders[0].get("customer_id") != customer_id:
@@ -124,7 +140,7 @@ class Broker:
 
         order_token = "ORDER_" + secrets.token_hex(16)
         self._context = ExecutorContext(
-            request_id=secrets.token_hex(16), customer_id=customer_id,
+            request_id=self._reply_context.request_id, customer_id=customer_id,
             order_id=order["id"], order_token=order_token,
             recipient_email=customer["email"],
             original_payment_reference=payment_reference,
@@ -142,6 +158,16 @@ class Broker:
             raise LookupError("No verified order for this request")
         return self._context
 
+    def reply_context(self) -> ReplyContext:
+        """Trusted contact routing only; grants no order lookup/refund authority.
+
+        The demo assumes the request envelope is authenticated. Never use an
+        address supplied by the model or a reply-to address from the email body.
+        """
+        if self._reply_context is None:
+            raise LookupError("No verified recipient for this request")
+        return self._reply_context
+
     def resolve(self, token):
         """Trusted executor only. Never register this method as an agent tool.
 
@@ -158,4 +184,5 @@ class Broker:
     def close(self):
         """Expire this broker's resolver after the executor finishes the request."""
         self._context = None
+        self._reply_context = None
         self._used = True

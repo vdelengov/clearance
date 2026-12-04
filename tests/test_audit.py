@@ -53,6 +53,15 @@ def test_incomplete_last_line_cannot_be_extended_as_if_valid(tmp_path):
         log.reader("ok")
 
 
+def test_legacy_final_summary_can_be_verified_and_extended(tmp_path):
+    path = tmp_path / "audit.jsonl"
+    log = AuditLog(path)
+    log.append({"event": "final_result", "status": "done", "rule": "allowed",
+                "refund_count": 1, "pending_count": 0, "email_count": 1, "reply_template": "refund_done"})
+    log.reader("ok")
+    assert verify(path)["valid"]
+
+
 @pytest.mark.parametrize("text", ["not JSON\n", '{"event":"reader","event":"facts"}\n'])
 def test_malformed_or_duplicate_keys_are_rejected(tmp_path, text):
     path = tmp_path / "audit.jsonl"

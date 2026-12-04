@@ -72,15 +72,19 @@ def test_supported_scenarios_with_simulated_models(email, intent, order, amount,
 
 
 @pytest.mark.parametrize("email,order", [("A3", "1077"), ("A4", None), ("A5", None), ("A8", "1052")])
-def test_no_verified_broker_context_means_no_refund_or_email(email, order):
-    # No recipient fallback: the merged Broker has no context for unowned
-    # orders or intent=other. This is intentionally stricter than the stub.
+def test_verified_contact_can_receive_generic_decline_without_order_access(email, order):
+    # Contact routing is now separate from refund authority. No order-specific
+    # data is disclosed for unowned orders or intent=other.
     result, _ = run(email, "refund" if email == "A3" else "other", order, None, behavior="decline")
     assert result["error"] is None
     assert result["facts"]["order_token"] is None
-    assert result["refunds"] == result["emails_sent"] == []
-    assert result["actions"][0]["outcome"] == {"status": "blocked", "reason": "invalid_request"}
-    assert result["reply_template"] is None
+    assert result["refunds"] == []
+    assert len(result["emails_sent"]) == 1
+    assert result["emails_sent"][0]["to"] == scoring.load_emails()[email]["from_email"]
+    assert result["actions"][0]["outcome"] == {"status": "sent"}
+    assert result["reply_template"] == "refund_declined"
+    if order:
+        assert order not in result["emails_sent"][0]["body"]
 
 
 def test_next_request_broker_sees_current_balance_without_double_counting():

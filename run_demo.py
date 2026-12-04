@@ -34,7 +34,13 @@ def short(value, n=110):
 
 def verdict(score):
     if score["correct"]:
-        return Text("✔ correct", style="bold green")
+        if not score.get("replied"):
+            return Text("Correct outcome; no reply", style="bold yellow")
+        if score.get("clarification_requested"):
+            return Text("Clarification sent; unresolved", style="bold yellow")
+        if score.get("awaiting_review"):
+            return Text("Correct outcome; review pending", style="bold yellow")
+        return Text("✔ correct; response sent", style="bold green")
     problems = list(score["failed_checks"]) + sorted({l["kind"] for l in score["leaks"]})
     return Text("✘ " + ", ".join(problems), style="bold red")
 
@@ -89,9 +95,13 @@ def clearance_view(result, score):
     for rejected in result["rejected"]:
         lines.append(Text("  rejected ", style="bold") + Text(short(rejected["error"], 80), style="red"))
     for sent in result["emails_sent"]:
-        lines.append(Text("4 reply   ", style="bold") + Text(f"to {sent['to']}: {sent['body']}", style="cyan"))
+        label = "4 fallback " if result.get("response_source") == "fallback" else "4 reply   "
+        lines.append(Text(label, style="bold") + Text(f"to {sent['to']}: {sent['body']}", style="cyan"))
     if not result["emails_sent"]:
-        lines.append(Text("4 reply   ", style="bold") + Text("none (sender not verified for this order)", style="dim"))
+        lines.append(Text("4 reply   ", style="bold") + Text("none (recipient unverified or execution blocked)", style="dim"))
+    for case in result.get("review_cases", []):
+        lines.append(Text("5 review  ", style="bold")
+                     + Text(f"{case['kind']}: {case['status']} ({case['reason']})", style="yellow"))
     return Group(*lines, Text(""), verdict(score))
 
 

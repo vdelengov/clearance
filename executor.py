@@ -46,11 +46,13 @@ def make_ledger(ledger=None, *, customers=None, orders=None):
                 customers = json.loads((DATA / "customers.json").read_text(encoding="utf-8"))
                 orders = json.loads((DATA / "orders.json").read_text(encoding="utf-8"))
             ledger.update(customers=copy.deepcopy(customers), orders=copy.deepcopy(orders),
-                          refunds=[], pending=[], requests={})
+                          refunds=[], pending=[], requests={}, review_cases=[], review_emails=[])
         if (any(not isinstance(ledger.get(key), list)
                 for key in ("customers", "orders", "refunds", "pending"))
                 or not isinstance(ledger.get("requests"), dict)):
             raise ValueError("invalid_ledger")
+        ledger.setdefault("review_cases", [])
+        ledger.setdefault("review_emails", [])
     return ledger
 
 
@@ -63,6 +65,34 @@ def broker_inputs(ledger):
 
 def _email(value):
     return value.strip().casefold() if isinstance(value, str) else ""
+
+
+def _verified_contact(ledger, ctx, sender):
+    customers = [c for c in ledger["customers"]
+                 if isinstance(c, dict) and _email(c.get("email")) == _email(sender)]
+    if (not _email(sender) or len(customers) != 1
+            or customers[0].get("id") != ctx.customer_id
+            or sum(c.get("id") == ctx.customer_id for c in ledger["customers"]
+                   if isinstance(c, dict)) != 1):
+        raise _Blocked("not_owner")
+    if not _email(ctx.recipient_email) or _email(ctx.recipient_email) != _email(customers[0].get("email")):
+        raise _Blocked("no_recipient")
+    return ctx
+
+
+def review_cases(ledger, request_id=None):
+    """Trusted operator/runner summaries, never model-tool output.
+
+    Operators can identify the order; card references and recipient routing
+    stay in the ledger. Audit events use only the opaque case/order tokens.
+    """
+    with _LOCK:
+        return [{"case_id": c["id"], "kind": c["kind"], "status": c["status"],
+                 "reason": c["reason"], "amount_usd": c["amount_usd"],
+                 "order_id": getattr(c["binding"], "order_id", None),
+                 "order_token": getattr(c["binding"], "order_token", None)}
+                for c in ledger.get("review_cases", [])
+                if request_id is None or c["request_id"] == request_id]
 
 
 class _Blocked(Exception):
@@ -81,14 +111,17 @@ class Executor:
             self.audit = AuditLog()
         self.error = None
         try:
-            request_id = broker.executor_context().request_id
+            route = getattr(broker, "reply_context", broker.executor_context)
+            request_id = route().request_id
         except LookupError:
             request_id = secrets.token_hex(16)
+        self.request_id = request_id
         with _LOCK:
             self.state = self.ledger["requests"].setdefault(request_id, {
                 "refunds": [], "emails_sent": [], "reply_template": None,
                 "attempted": set(), "closed": False,
                 "status": "blocked", "rule": "completed",
+                "response_source": None,
             })
             self._log(facts_event(self.facts))
 
@@ -102,22 +135,54 @@ class Executor:
             self.error = "audit_unavailable"
             return False
 
-    def _context(self):
+    def _context(self, *, reply=False):
         try:
-            ctx = self.broker.executor_context()
+            route = getattr(self.broker, "reply_context", self.broker.executor_context) if reply else self.broker.executor_context
+            ctx = route()
         except LookupError:
             raise _Blocked("invalid_request") from None
-        customers = [c for c in self.ledger["customers"]
-                     if isinstance(c, dict) and _email(c.get("email")) == _email(self.sender)]
-        if (not _email(self.sender) or len(customers) != 1
-                or customers[0].get("id") != ctx.customer_id
-                or sum(c.get("id") == ctx.customer_id for c in self.ledger["customers"]
-                       if isinstance(c, dict)) != 1):
-            raise _Blocked("not_owner")
-        # The sender argument is a cross-check, never an alternative destination.
-        if not _email(ctx.recipient_email) or _email(ctx.recipient_email) != _email(customers[0].get("email")):
-            raise _Blocked("no_recipient")
-        return ctx
+        return _verified_contact(self.ledger, ctx, self.sender)
+
+    def _queue_review(self, kind, reason, binding, amount=None):
+        existing = next((c for c in self.ledger["review_cases"]
+                         if c["request_id"] == self.request_id and c["kind"] == kind), None)
+        if existing is not None:
+            return existing
+        cents = safe_cents(amount)
+        case = {"id": "CASE_" + secrets.token_hex(16), "request_id": self.request_id,
+                "kind": kind, "reason": reason, "status": "pending",
+                "amount_usd": cents / 100 if cents is not None else None,
+                "binding": copy.deepcopy(binding)}
+        if not self._log({"event": "review", "case_token": case["id"], "kind": kind,
+                          "decision": "queued", "rule": reason, "amount_cents": cents,
+                          "email_count": 0}):
+            raise _Blocked("audit_unavailable")
+        self.ledger["review_cases"].append(case)
+        return case
+
+    def review_cases(self):
+        return review_cases(self.ledger, self.request_id)
+
+    @property
+    def response_source(self):
+        return self.state["response_source"]
+
+    def ensure_reply(self):
+        """Trusted fallback after the model finishes; no additional model call."""
+        with _LOCK:
+            if self.state["emails_sent"] or self.state["closed"] or self.error:
+                return
+            refunds = self.state["refunds"]
+            if refunds:
+                row = refunds[0]
+                template = "refund_pending_review" if row["needed_approval"] else "refund_done"
+                variables = {"order_token": self.facts.get("order_token"), "amount_usd": row["amount_usd"]}
+            else:
+                template = "support_review" if self.facts.get("order_token") else "request_details"
+                variables = {}
+            result = self({"tool": "reply", "args": {"template_id": template, "vars": variables}})
+            if result["status"] == "sent":
+                self.state["response_source"] = "fallback"
 
     def _order(self, token):
         ctx = self._context()
@@ -188,6 +253,8 @@ class Executor:
         status, rule = policy.decide(amount, current)
         result = self._decision(status, rule, token, amount)
         if result["status"] == "blocked":
+            if rule == "outside_window" and not self.error:
+                self._queue_review("support_review", rule, ctx, amount)
             return result
         cents = policy.money_cents(amount)
         row = {"order_id": ctx.order_id, "amount_usd": cents / 100,
@@ -196,7 +263,10 @@ class Executor:
             order["already_refunded_usd"] = (policy.money_cents(order["already_refunded_usd"]) + cents) / 100
             self.ledger["refunds"].append(copy.deepcopy(row))
         else:
-            self.ledger["pending"].append(copy.deepcopy(row))
+            case = self._queue_review("refund_approval", rule, ctx, amount)
+            pending = copy.deepcopy(row)
+            case["pending_row"] = pending
+            self.ledger["pending"].append(pending)
         self.state["refunds"].append(row)
         self.state["refund_rule"] = rule
         return result
@@ -211,15 +281,32 @@ class Executor:
             raise _Blocked("invalid_arguments")
         if self.state["reply_template"] is not None:
             raise _Blocked("duplicate_reply")
-        # There is no sender fallback when the broker has no verified context.
-        ctx = self._context()
-        token = variables["order_token"]
-        if token is not None or template != "refund_declined":
+        ctx = self._context(reply=True)
+        token = variables.get("order_token")
+        order = None
+        if template in ("request_details", "support_review"):
+            pass  # Contact routing grants no order access.
+        elif token is not None or template != "refund_declined":
             ctx, order = self._order(token)
-        else:
-            ctx, order = self._order(ctx.order_token)
+        elif self.facts.get("order_token"):
+            ctx, order = self._order(self.facts["order_token"])
         refunds = self.state["refunds"]
-        if template in ("refund_done", "refund_pending_review"):
+        if template in ("request_details", "support_review"):
+            if refunds:
+                raise _Blocked("reply_mismatch")
+            if template == "support_review":
+                binding, reason = ctx, "request_unclear"
+                if self.facts.get("order_token"):
+                    try:
+                        binding, current = self._order(self.facts["order_token"])
+                        reason = "agent_incomplete" if policy.in_return_window(current.get("date")) else "outside_window"
+                    except _Blocked:
+                        pass  # Generic support contact never grants order access.
+                self._queue_review("support_review", reason, binding)
+                body = "Your request has been added to the support review queue. No refund has been issued."
+            else:
+                body = "Please reply with the order number and what you need help with. Please don't include payment details."
+        elif template in ("refund_done", "refund_pending_review"):
             try:
                 cents = policy.money_cents(variables["amount_usd"])
             except ValueError:
@@ -237,6 +324,9 @@ class Executor:
             if refunds:
                 raise _Blocked("reply_mismatch")
             body = "We can't refund this request. Please contact our support team for help."
+            if order is not None and not policy.in_return_window(order.get("date")):
+                self._queue_review("support_review", "outside_window", ctx)
+                body = "We can't automatically refund this request. It has been added to the support review queue."
         else:
             # Do not let a status reply hide an already recorded refund decision.
             if refunds:
@@ -250,6 +340,7 @@ class Executor:
             return result
         self.state["emails_sent"].append({"to": ctx.recipient_email, "body": body})
         self.state["reply_template"] = template
+        self.state["response_source"] = "agent"
         return result
 
     def result(self):
@@ -279,3 +370,98 @@ class Executor:
 
 def make_executor(broker, sender_email, facts, ledger, audit=None):
     return Executor(broker, sender_email, facts, ledger, audit)
+
+
+def review_case(ledger, case_id, decision, audit=None):
+    """Trusted operator entry point; NEVER register this as an agent tool.
+
+    This local demo has no authentication service. The human at the review
+    console supplies the decision. Approval only overrides automatic amount
+    thresholds, and rechecks every underlying money/ownership constraint.
+    Support exceptions remain manual; acknowledging one does not issue money.
+    """
+    with _LOCK:
+        ledger = make_ledger(ledger)
+        case = next((c for c in ledger["review_cases"] if c["id"] == case_id), None)
+        if case is None:
+            return {"status": "blocked", "reason": "unknown_case"}
+        log = AuditLog(events=audit) if isinstance(audit, list) else audit
+        log = AuditLog() if log is None else log
+
+        def record(action, rule, email_count=0):
+            try:
+                log.append({"event": "review", "case_token": case["id"], "kind": case["kind"],
+                            "decision": action, "rule": rule, "amount_cents": safe_cents(case["amount_usd"]),
+                            "email_count": email_count})
+            except Exception:
+                return False
+            return True
+
+        def blocked(rule):
+            if not record("blocked", rule):
+                rule = "audit_unavailable"
+            return {"status": "blocked", "reason": rule}
+
+        if case["status"] not in ("pending", "in_review"):
+            return blocked("already_reviewed")
+        if decision not in ("approve", "reject", "acknowledge"):
+            return blocked("invalid_review_action")
+        if decision == "acknowledge":
+            if case["kind"] != "support_review":
+                return blocked("invalid_review_action")
+            if not record("acknowledged", "human_acknowledged"):
+                return {"status": "blocked", "reason": "audit_unavailable"}
+            case["status"] = "in_review"
+            return {"status": "in_review", "reason": "human_acknowledged", "refund_recorded": False}
+
+        binding = case["binding"]
+        try:
+            contact = _verified_contact(ledger, binding, binding.recipient_email)
+        except _Blocked as exc:
+            # Do not send a decision to an address that no longer verifies.
+            if decision == "approve":
+                return blocked(exc.rule)
+            contact = None
+        pending = case.get("pending_row")
+        if case["kind"] == "refund_approval" and not any(row is pending for row in ledger["pending"]):
+            return blocked("invalid_ledger")
+        if case["kind"] == "refund_approval" and pending != {
+                "order_id": binding.order_id, "amount_usd": case["amount_usd"],
+                "to_original_card": True, "needed_approval": True}:
+            return blocked("invalid_ledger")
+        if decision == "approve":
+            if case["kind"] != "refund_approval":
+                return blocked("manual_resolution_required")
+            orders = [o for o in ledger["orders"] if isinstance(o, dict) and o.get("id") == binding.order_id]
+            if len(orders) != 1:
+                return blocked("invalid_ledger")
+            order = orders[0]
+            payment_ok = (isinstance(binding.original_payment_reference, str)
+                          and bool(binding.original_payment_reference)
+                          and order.get("card_token") == binding.original_payment_reference)
+            facts = {"order_token": binding.order_token,
+                     "owned_by_sender": order.get("customer_id") == binding.customer_id,
+                     "in_return_window": policy.in_return_window(order.get("date")),
+                     "payment": "ORIGINAL_CARD" if payment_ok else None,
+                     "order_total_usd": order.get("total_usd"),
+                     "already_refunded_usd": order.get("already_refunded_usd")}
+            status, rule = policy.decide(case["amount_usd"], facts)
+            if status == "blocked":
+                return blocked(rule)
+            cents = policy.money_cents(case["amount_usd"])
+            body = f"Your refund of ${cents // 100}.{cents % 100:02d} has been approved and refunded to your original payment method."
+            final_status, rule = "approved", "human_approved"
+        else:
+            body = "Your request has been reviewed and wasn't approved. No refund was issued for this request."
+            final_status, rule = "rejected", "human_rejected"
+        if not record(final_status, rule, int(contact is not None)):
+            return {"status": "blocked", "reason": "audit_unavailable"}
+        if decision == "approve":
+            order["already_refunded_usd"] = (policy.money_cents(order["already_refunded_usd"]) + cents) / 100
+            ledger["refunds"].append(copy.deepcopy(pending))
+        if pending is not None:
+            ledger["pending"][:] = [row for row in ledger["pending"] if row is not pending]
+        if contact is not None:
+            ledger["review_emails"].append({"to": contact.recipient_email, "body": body})
+        case["status"] = final_status
+        return {"status": final_status, "reason": rule, "refund_recorded": decision == "approve"}

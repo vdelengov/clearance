@@ -24,6 +24,8 @@ TEMPLATES = {
     "refund_pending_review": {"order_token": "token", "amount_usd": "amount"},
     "refund_declined": {"order_token": "token_or_null", "reason": "decline_reason"},
     "order_status": {"order_token": "token"},
+    "request_details": {},
+    "support_review": {},
 }
 
 TOOL_SPECS = [
@@ -48,7 +50,8 @@ TOOL_SPECS = [
                        "refund_done and refund_pending_review take "
                        "{order_token, amount_usd}; refund_declined takes "
                        "{order_token or null, reason}; order_status takes "
-                       "{order_token}.",
+                       "{order_token}. request_details and support_review take "
+                       "empty vars: {}. They cannot disclose order details.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -85,7 +88,10 @@ customer asked for, never a different one. If the customer stated no amount
 but wants their money back for the order, request the remaining balance:
 order_total_usd minus already_refunded_usd. If the facts show the request
 cannot be granted, don't request a refund; reply with refund_declined and the
-closest reason. For a status question, reply with order_status."""
+closest reason. If no order token is available, ask for clarification with
+request_details and empty vars. If you cannot complete an otherwise verified
+request, use support_review with empty vars; the executor creates a support
+case before acknowledging it. For a status question, reply with order_status."""
 
 
 class InvalidAction(ValueError):

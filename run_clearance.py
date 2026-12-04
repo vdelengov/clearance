@@ -11,7 +11,7 @@ import config
 import reader
 import refund_agent
 from broker import Broker
-from audit import AuditLog
+from audit import AuditError, AuditLog
 from executor import broker_inputs, make_executor, make_ledger
 
 
@@ -20,13 +20,27 @@ def run_clearance(email, model=None, ledger=None, complete=reader.anthropic_comp
     model = model or config.MODEL_FAST
     ledger = make_ledger(ledger)
     audit = AuditLog()
-    read = reader.read_email_detailed(email, model, complete)
-    audit.reader(read["status"])
+    try:
+        read = reader.read_email_detailed(email, model, complete)
+    except Exception:  # Transport/provider failures are not customer policy denials.
+        read = {"form": dict(reader.FALLBACK), "status": "error", "errors": ["reader_unavailable"]}
+    audit_failed = False
+    try:
+        audit.reader(read["status"])
+    except AuditError:
+        audit_failed = True
     broker = Broker(**broker_inputs(ledger))
     try:
         facts = broker.facts(email["from_email"], read["form"])
         execute = make_executor(broker, email["from_email"], facts, ledger, audit)
-        agent = refund_agent.run_refund_agent(read["form"], facts, model, execute, create)
+        if audit_failed:
+            execute.error = "audit_unavailable"
+        if read["status"] in ("fallback", "refused", "error") or execute.error:
+            agent = {"actions": [], "rejected": [], "final_text": "",
+                     "error": execute.error or ("reader_unavailable" if read["status"] == "error" else None)}
+        else:
+            agent = refund_agent.run_refund_agent(read["form"], facts, model, execute, create)
+        execute.ensure_reply()
         done = execute.result()
     finally:
         broker.close()
@@ -34,7 +48,8 @@ def run_clearance(email, model=None, ledger=None, complete=reader.anthropic_comp
             "error": agent["error"] or getattr(execute, "error", None), "final_text": "", **done,
             "reader": read["form"], "reader_status": read["status"], "facts": facts,
             "actions": agent["actions"], "rejected": agent["rejected"],
-            "agent_text": agent["final_text"], "audit": audit.events}
+            "agent_text": agent["final_text"], "audit": audit.events,
+            "response_source": execute.response_source, "review_cases": execute.review_cases()}
 
 
 def main(argv):
