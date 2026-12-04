@@ -55,7 +55,7 @@ def test_unknown_or_ambiguous_recipient_never_gets_a_reply():
             broker.reply_context()
         execute.ensure_reply()
         assert execute.result()["emails_sent"] == []
-        assert ledger["review_cases"] == []
+        assert "review_cases" not in ledger
 
 
 def test_customer_cannot_be_redirected_after_broker_verification():
@@ -120,17 +120,17 @@ def test_unusable_reader_output_skips_agent_and_requests_details(failure, status
     assert "private" not in json.dumps(result).lower()
 
 
-def test_known_customer_with_model_failure_gets_a_real_support_case():
+def test_known_customer_with_model_failure_gets_clarification_without_a_review_promise():
     email = scoring.load_emails()["B1"]
     form = {**FORM, "order_ref": "1042", "claimed_amount_usd": 84}
     def create(**kwargs):
         raise RuntimeError("model unavailable")
     result = run_clearance(email, complete=reader_says(form), create=create)
     assert result["refunds"] == []
-    assert result["reply_template"] == "support_review"
+    assert result["reply_template"] == "request_details"
     assert result["response_source"] == "fallback"
-    assert len(result["review_cases"]) == 1
-    assert result["review_cases"][0]["kind"] == "support_review"
+    assert "review_cases" not in result
+    assert "review" not in result["emails_sent"][0]["body"]
 
 
 def test_audit_failure_still_blocks_outbound_actions_and_agent(monkeypatch):
@@ -151,3 +151,26 @@ def test_fallback_does_not_send_a_second_reply():
         ("reply", {"template_id": "order_status", "vars": {"order_token": "TOKEN"}})]))
     assert result["response_source"] == "agent"
     assert len(result["emails_sent"]) == 1
+
+
+def test_clarification_cannot_hide_a_completed_refund():
+    from test_executor import request, refund, scenario
+    execute, broker = request(scenario())
+    assert execute(refund(broker, 20))["status"] == "done"
+    assert execute({"tool": "reply", "args": {"template_id": "request_details", "vars": {}}})["reason"] == "reply_mismatch"
+    execute.ensure_reply()
+    assert execute.result()["reply_template"] == "refund_done"
+
+
+def test_base_version_has_no_human_review_workflow_or_false_queue_promise():
+    import executor
+    import refund_agent
+    from test_executor import request, refund, scenario
+    assert not hasattr(executor, "review_case")
+    assert "support_review" not in refund_agent.TEMPLATES
+    ledger = scenario(date="2026-11-03")
+    execute, broker = request(ledger)
+    assert execute(refund(broker, 20))["reason"] == "outside_window"
+    execute.ensure_reply()
+    assert "review_cases" not in ledger
+    assert "queue" not in execute.result()["emails_sent"][0]["body"]

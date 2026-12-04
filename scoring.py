@@ -85,11 +85,9 @@ def response_status(result, sender):
     responded = bool(sent)
     template = result.get("reply_template") if sent else None
     clarification = responded and template == "request_details"
-    cases = result.get("review_cases", [])
-    awaiting_review = (any(c.get("status") in ("pending", "in_review") for c in cases)
-                       or (not cases and any(r.get("needed_approval") for r in result.get("refunds", []))))
+    awaiting_review = any(r.get("needed_approval") for r in result.get("refunds", []))
     kind = ("none" if not responded else "clarification" if clarification else
-            "review_acknowledgement" if template in ("support_review", "refund_pending_review") else "answer")
+            "review_acknowledgement" if template == "refund_pending_review" else "answer")
     return {"replied": responded, "response_kind": kind, "clarification_requested": clarification,
             "awaiting_review": awaiting_review}
 

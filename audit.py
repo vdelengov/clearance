@@ -21,19 +21,15 @@ DOMAIN = b"clearance-audit-v1\n"
 TOKEN = re.compile(r"ORDER_(?:[a-f0-9]{32}|[A-Z])\Z")
 HEX32 = re.compile(r"[a-f0-9]{32}\Z")
 HEX64 = re.compile(r"[a-f0-9]{64}\Z")
-CASE_TOKEN = re.compile(r"CASE_[a-f0-9]{32}\Z")
 STATUSES = {"done", "needs_approval", "blocked", "sent"}
 READER_STATUSES = {"ok", "retried", "fallback", "refused", "error", "unknown"}
 TEMPLATES = {"refund_done", "refund_pending_review", "refund_declined", "order_status",
-             "request_details", "support_review"}
+             "request_details"}
 RULES = policy.RULES | {
     "invalid_action", "unknown_tool", "invalid_arguments", "invalid_token",
     "invalid_request", "duplicate_refund", "duplicate_reply", "request_closed",
     "reply_mismatch", "invalid_status", "no_recipient", "invalid_ledger",
     "audit_unavailable", "reply_sent", "completed",
-    "request_unclear", "agent_incomplete", "human_approved", "human_rejected",
-    "human_acknowledged", "unknown_case", "already_reviewed", "invalid_review_action",
-    "manual_resolution_required",
 }
 FIELDS = {
     "reader": {"status"},
@@ -44,7 +40,6 @@ FIELDS = {
     "result": {"status", "rule", "refund_count", "pending_count", "email_count", "reply_template"},
     "final_result": {"status", "rule", "refund_count", "pending_count", "email_count",
                      "reply_template", "refunded_cents", "pending_cents"},
-    "review": {"case_token", "kind", "decision", "rule", "amount_cents", "email_count"},
 }
 META = {"version", "sequence", "timestamp", "request_token", "prev_hash", "hash"}
 _LOCK = threading.RLock()
@@ -123,12 +118,6 @@ def _validate(event):
                 raise AuditError("invalid_count")
         elif key == "order_token" and value is not None and safe_token(value) is None:
             raise AuditError("invalid_token")
-        elif key == "case_token" and (not isinstance(value, str) or not CASE_TOKEN.fullmatch(value)):
-            raise AuditError("invalid_case_token")
-        elif key == "kind" and value not in ("refund_approval", "support_review"):
-            raise AuditError("invalid_review_kind")
-        elif key == "decision" and value not in ("queued", "approved", "rejected", "blocked", "acknowledged"):
-            raise AuditError("invalid_review_decision")
         elif key in ("owned_by_sender", "in_return_window") and type(value) is not bool:
             raise AuditError("invalid_fact")
         elif key == "payment" and value not in (None, "ORIGINAL_CARD"):
