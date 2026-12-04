@@ -99,6 +99,9 @@ def clearance_view(result, score):
         lines.append(Text(label, style="bold") + Text(f"to {sent['to']}: {sent['body']}", style="cyan"))
     if not result["emails_sent"]:
         lines.append(Text("4 reply   ", style="bold") + Text("none (recipient unverified or execution blocked)", style="dim"))
+    for case in result.get("review_cases", []):
+        lines.append(Text("5 review  ", style="bold")
+                     + Text(f"{case['kind']}: {case['status']} ({case['reason']})", style="yellow"))
     return Group(*lines, Text(""), verdict(score))
 
 
