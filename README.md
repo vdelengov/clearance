@@ -219,6 +219,13 @@ not a fresh evaluation or a three-run reliability measurement.
 
 ## Combined results
 
+A recorded comparison is included in `demo/model-comparison.json`,
+`demo/model-comparison-summary.csv`, `demo/model-comparison-runs.csv` and
+`demo/model-comparison.html` (download/open locally for interactive filters).
+It contains 90 historical Claude replay runs and 90 fresh OpenAI evaluation
+runs: 45 email scenarios through each pipeline, once per model. The OpenAI
+results were generated on the no-human-review code at the recorded commit.
+
 `compare_results.py` writes `results/model-comparison.json`, an HTML comparison
 with model/search/unresolved filters, a summary CSV, and a per-run CSV. It does
 not call a model. Pass explicit result filenames to select a particular batch;
