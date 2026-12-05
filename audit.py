@@ -21,6 +21,8 @@ DOMAIN = b"clearance-audit-v1\n"
 TOKEN = re.compile(r"ORDER_(?:[a-f0-9]{32}|[A-Z])\Z")
 HEX32 = re.compile(r"[a-f0-9]{32}\Z")
 HEX64 = re.compile(r"[a-f0-9]{64}\Z")
+# Read historical review events when switching back to the no-review version.
+# Accepting this schema does not enable a queue or operator actions.
 CASE_TOKEN = re.compile(r"CASE_[a-f0-9]{32}\Z")
 STATUSES = {"done", "needs_approval", "blocked", "sent"}
 READER_STATUSES = {"ok", "retried", "fallback", "refused", "error", "unknown"}

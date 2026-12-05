@@ -91,7 +91,7 @@ recipients remain blocked. Rerun to measure the response-completion improvement.
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env            # add your Anthropic API key
+cp .env.example .env            # add the key for the provider you use
 python run_demo.py              # A7, B3, C7 side by side, live
 python run_demo.py --replay     # the same from saved runs in demo/, no API key needed
 python run_clearance.py B3      # one email through Clearance, step by step
@@ -198,7 +198,67 @@ legacy treatment of `no_refund`. New service metrics expose what it cannot show:
 - `unresolved_runs`: silence, clarification, review, an error or an incorrect
   outcome remains. This is a workflow indicator, not a semantic judge of message quality.
 
-All model calls remain in `reader.py`, `refund_agent.py`, and the comparison
-`baseline_agent.py`. The review flow, fallback replies, policy, broker and audit
-use plain Python. The current pipeline uses Anthropic's configured model;
-setting an OpenAI key alone does not connect an OpenAI provider.
+The runner uses `providers.py` for model calls from the reader, refund agent and
+comparison baseline. Fallback replies, policy, broker and audit use plain Python.
+
+## Claude and OpenAI
+
+Anthropic remains the default. Set `ANTHROPIC_API_KEY` for Claude and/or
+`OPENAI_API_KEY` for OpenAI in the ignored `.env`. Models come from
+`CLEARANCE_MODEL_FAST` (default `claude-haiku-5-5`) and `CLEARANCE_MODEL_OPENAI`
+(default `gpt-6-luna`). OpenAI uses the Responses API with low reasoning effort,
+configurable through `CLEARANCE_OPENAI_REASONING_EFFORT`.
+
+```bash
+python run_demo.py --provider openai           # live, both pipelines
+python run_demo.py --provider both             # live, requires both keys
+python run_demo.py --provider both --replay    # saved Claude + OpenAI; no keys or charges
+python run_clearance.py B1 --provider openai
+python evals.py both --provider openai --runs 1 --workers 4
+python evals.py both --provider both --runs 3   # separate provider/model summaries
+python run_demo.py --provider openai --save-replay
+python compare_results.py                     # combine both bundled replay sets
+python compare_results.py demo/replay.json results/baseline-openai-*.json results/clearance-openai-*.json
+```
+
+`--model` overrides a single provider. With `--provider both`, use separate
+`--anthropic-model` and `--openai-model` overrides. A live dual-provider run
+checks both keys before spending on either provider. Replay labels show the
+actual recorded model, not the current environment's model setting.
+
+The two providers use the same prompts, Python action validation, broker, policy
+and executor. The OpenAI adapter preserves reasoning and tool-call history,
+rejects incomplete responses, and sanitizes transport errors. It does not add
+tools or give the refund agent access to private customer records. API usage is
+recorded separately per run. Reader/refund-agent callback injection still works
+for tests without model calls.
+
+Evaluation filenames include the provider; results include provider, model,
+source commit and whether tracked code was modified. Demo replays remain separate:
+`demo/replay.json` for Claude and `demo/replay-openai.json` for OpenAI. The
+existing Claude recording is preserved. A selected replay is a demonstration,
+not a fresh evaluation or a three-run reliability measurement.
+
+## Combined results
+
+A recorded comparison is included in `demo/model-comparison.json`,
+`demo/model-comparison-summary.csv`, `demo/model-comparison-runs.csv` and
+`demo/model-comparison.html` (download/open locally for interactive filters).
+It contains 90 historical Claude replay runs and 90 fresh OpenAI evaluation
+runs: 45 email scenarios through each pipeline, once per model. The OpenAI
+results were generated on the no-human-review code at the recorded commit.
+
+`compare_results.py` writes `results/model-comparison.json`, an HTML comparison
+with model/search/unresolved filters, a summary CSV, and a per-run CSV. It does
+not call a model. Pass explicit result filenames to select a particular batch;
+wildcards include every matching batch, including earlier smoke tests.
+
+The report keeps provider, model, code revision and source type separate. It
+shows outcome correctness, recorded responses, leak detections, errors and
+unresolved approvals/clarifications. Full raw results stay in the JSON. The
+bundled Claude replay selected a failing baseline example when available; do
+not interpret its rates versus fresh OpenAI runs as a controlled model ranking.
+For that, rerun both providers on the same code, email set and repetition count.
+
+The no-review version can verify historical human-review audit entries when
+switching branches; this log compatibility does not enable operator actions.

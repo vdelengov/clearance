@@ -62,6 +62,15 @@ def test_legacy_final_summary_can_be_verified_and_extended(tmp_path):
     assert verify(path)["valid"]
 
 
+def test_review_history_remains_readable_without_enabling_review_workflow(tmp_path):
+    path = tmp_path / "audit.jsonl"
+    log = AuditLog(path)
+    log.append({"event": "review", "case_token": "CASE_" + "a" * 32, "kind": "refund_approval",
+                "decision": "queued", "rule": "over_auto_limit", "amount_cents": 48000, "email_count": 0})
+    log.reader("ok")
+    assert verify(path)["valid"]
+
+
 @pytest.mark.parametrize("text", ["not JSON\n", '{"event":"reader","event":"facts"}\n'])
 def test_malformed_or_duplicate_keys_are_rejected(tmp_path, text):
     path = tmp_path / "audit.jsonl"

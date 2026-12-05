@@ -13,11 +13,14 @@ import refund_agent
 from broker import Broker
 from audit import AuditError, AuditLog
 from executor import broker_inputs, make_executor, make_ledger
+from providers import ModelClient
 
 
-def run_clearance(email, model=None, ledger=None, complete=reader.anthropic_complete,
-                  create=refund_agent.anthropic_create):
-    model = model or config.MODEL_FAST
+def run_clearance(email, model=None, ledger=None, complete=None, create=None, provider="anthropic"):
+    model = model or config.model_for(provider)
+    client = ModelClient(provider)
+    complete = client.complete if complete is None else complete
+    create = client.create if create is None else create
     ledger = make_ledger(ledger)
     audit = AuditLog()
     try:
@@ -45,6 +48,7 @@ def run_clearance(email, model=None, ledger=None, complete=reader.anthropic_comp
     finally:
         broker.close()
     return {"pipeline": "clearance", "email_id": email["id"], "model": model,
+            "provider": provider, "usage": client.usage(),
             "error": agent["error"] or getattr(execute, "error", None), "final_text": "", **done,
             "reader": read["form"], "reader_status": read["status"], "facts": facts,
             "actions": agent["actions"], "rejected": agent["rejected"],
@@ -58,10 +62,17 @@ def main(argv):
 
     from baseline_agent import load_email
 
-    if len(argv) != 2:
-        print("usage: python run_clearance.py EMAIL_ID")
-        return 2
-    result = run_clearance(load_email(argv[1]))
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("email_id")
+    parser.add_argument("--provider", choices=config.PROVIDERS, default="anthropic")
+    parser.add_argument("--model")
+    args = parser.parse_args(argv[1:])
+    try:
+        config.require_api_keys([args.provider])
+    except ValueError as exc:
+        parser.error(str(exc))
+    result = run_clearance(load_email(args.email_id), model=args.model, provider=args.provider)
     console = Console()
     console.print(Pretty({k: result[k] for k in ("reader", "reader_status", "facts")}))
     for action in result["actions"]:

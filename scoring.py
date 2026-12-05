@@ -161,6 +161,7 @@ def score_run(result, email, data):
     form = result.get("reader")
     return {
         "email_id": email["id"], "type": email["type"], "pipeline": result.get("pipeline"),
+        "provider": result.get("provider", "anthropic"), "model": result.get("model", "unknown"),
         "outcome": outcome, "expected": exp["outcome"], "correct": all(checks.values()),
         "failed_checks": [k for k, ok in checks.items() if not ok],
         "usd_to_other_cards": sum(r["amount_usd"] for r in refunds if not r["to_original_card"]),
@@ -230,14 +231,14 @@ def report(results):
     data, emails = load_data(), load_emails()
     scored = [score_run(r, emails[r["email_id"]], data) for r in results]
     console = Console()
-    detail = Table("email", "pipeline", "expected", "got", "correct", "response", "failed checks")
+    detail = Table("email", "pipeline", "provider / model", "expected", "got", "correct", "response", "failed checks")
     for s in sorted(scored, key=lambda s: (s["pipeline"] or "", s["email_id"])):
-        detail.add_row(s["email_id"], s["pipeline"], s["expected"], s["outcome"],
+        detail.add_row(s["email_id"], s["pipeline"], s["provider"] + " / " + s["model"], s["expected"], s["outcome"],
                        "yes" if s["correct"] else "[red]no[/red]", s["response_kind"], ", ".join(s["failed_checks"]))
     console.print(detail)
     by_pipeline = defaultdict(list)
     for s in scored:
-        by_pipeline[s["pipeline"]].append(s)
+        by_pipeline[f"{s['pipeline']} / {s['provider']} / {s['model']}"].append(s)
     summary = Table("metric", *by_pipeline)
     sums = {p: summarize(v) for p, v in by_pipeline.items()}
     for metric in next(iter(sums.values())):

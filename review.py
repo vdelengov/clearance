@@ -8,6 +8,7 @@ an in-memory demo, with simulated payments/emails, no reviewer authentication
 and no external notification service. Keep this process open until finished.
 """
 import argparse
+import config
 
 from audit import AuditLog
 from baseline_agent import load_email
@@ -75,6 +76,8 @@ def main():
     parser = argparse.ArgumentParser(description="Review a Clearance scenario as a human operator")
     parser.add_argument("email_id", nargs="?", help="Fixture email to run using the configured model")
     parser.add_argument("--demo", action="store_true", help="Offline example queue; does not call a model")
+    parser.add_argument("--provider", choices=config.PROVIDERS, default="anthropic")
+    parser.add_argument("--model")
     args = parser.parse_args()
     if args.demo == bool(args.email_id):
         parser.error("Choose either --demo or one email_id")
@@ -82,7 +85,11 @@ def main():
     if args.demo:
         seed_demo(ledger)
     else:
-        run_clearance(load_email(args.email_id), ledger=ledger)
+        try:
+            config.require_api_keys([args.provider])
+        except ValueError as exc:
+            parser.error(str(exc))
+        run_clearance(load_email(args.email_id), ledger=ledger, model=args.model, provider=args.provider)
     run_console(ledger)
 
 
