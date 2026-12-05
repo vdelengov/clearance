@@ -53,7 +53,7 @@ def run_clearance(email, model=None, ledger=None, complete=None, create=None, pr
             "reader": read["form"], "reader_status": read["status"], "facts": facts,
             "actions": agent["actions"], "rejected": agent["rejected"],
             "agent_text": agent["final_text"], "audit": audit.events,
-            "response_source": execute.response_source}
+            "response_source": execute.response_source, "review_cases": execute.review_cases()}
 
 
 def main(argv):

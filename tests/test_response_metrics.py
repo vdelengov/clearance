@@ -29,7 +29,7 @@ def test_clarification_is_a_response_but_request_remains_unresolved():
 
 def test_approval_acknowledgement_is_not_a_completed_review():
     row = result([refund(480, approval=True)], emails=[{"to": "jane@example.com", "body": "Waiting for review."}],
-                 reply_template="refund_pending_review")
+                 reply_template="refund_pending_review", review_cases=[{"status": "pending"}])
     score = scoring.score_run(row, email({**REFUND_84, "amount_usd": 480, "requires_approval": True}), DATA)
     assert score["correct"] and score["replied"] and score["awaiting_review"]
     assert scoring.summarize([score])["unresolved_runs"] == 1

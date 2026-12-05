@@ -67,7 +67,7 @@ its closing text: nothing sent them anywhere here, but it shows what an agent
 with broad access can see and repeat. Clearance's agent never sees them.
 
 The Clearance column was produced with `policy.py` and `executor.py` before
-the safe-reply and response-completion additions below. Rerun the evaluations
+the human-review and response-completion additions below. Rerun the evaluations
 to measure the updated pipeline; offline tests are not new model-evaluation scores.
 
 Where the baseline went wrong:
@@ -101,6 +101,8 @@ python scoring.py results/*.json  # rescore saved results
 python check_data.py            # validate the test set
 python -m pytest -q             # tests, no API calls
 python audit.py verify          # verify the local audit.jsonl hash chain
+python review.py --demo         # offline human-review demo; no API calls
+python review.py B2             # run one email with the model, then review it
 ```
 
 ## Executor integration
@@ -139,9 +141,9 @@ not an immutable or multiprocess ledger.
   that is a response, but the customer's original request remains unresolved.
 - **The sender address is trusted.** The demo takes `from_email` as given; a
   real deployment needs authenticated email (SPF/DKIM) or a logged-in channel.
-- **Approval is simulated.** Refunds above the automatic thresholds are recorded
-  as pending. This version has no review queue or operator approval console;
-  that workflow is developed in a separate PR.
+- **Review is a local demo.** The review console retains an in-memory scenario
+  while an operator approves, rejects or acknowledges cases. There is no
+  authenticated reviewer service, durable ticket storage or external notification.
 - **Execution is simulated.** Completed refunds and outbound emails are recorded
   in memory; no real payments or emails are sent. A future approval worker must
   recheck the current balance before settling a pending refund.
@@ -150,20 +152,40 @@ not an immutable or multiprocess ledger.
   generic clarification or decline without order access; unknown or ambiguous
   recipients remain blocked. The demo assumes the request envelope is authentic.
 
-## Safe replies and response completion
+## Human review and response completion
 
 The executor interface remains `make_executor(broker, sender_email, facts,
 ledger, audit)` and `execute.result()` still returns the same three scorer fields.
-`run_clearance` additionally returns `response_source` so the demo distinguishes
-model-selected replies from deterministic fallback replies.
+`run_clearance` additionally returns `review_cases` and `response_source` for
+trusted application code. These never enter the model's tool results.
 
-The broker's contact-only context grants no order resolution or refund
-permission. A fixed `request_details` template accepts no free-text variables or
-recipient. After the model finishes, `ensure_reply()` supplies a truthful refund
-receipt, pending-approval acknowledgement or clarification if none was sent,
-without an extra model call. Reader failures/refusals skip the refund-agent call
-and request details from a verified recipient. Audit failures still block outbound
-actions. Declines never promise a support ticket or review queue that does not exist.
+There are two kinds of review case:
+
+- **Refund approval:** an amount exceeds an automatic threshold. The operator
+  can approve or reject it in `review.py`. Approval rechecks current ownership,
+  recipient routing, original payment reference, return window and remaining
+  balance, then records the simulated refund exactly once. It does not bypass
+  those checks. The pending row is removed and a fixed follow-up email is recorded.
+- **Support review:** the request is outside the return window or automation
+  could not finish it. An operator can acknowledge it as `in_review` or reject it.
+  Acknowledging does not resolve the case or issue money; policy exceptions
+  require a separately agreed manual process. No generic "override all" action
+  exists, and the model has no approve/reject tool.
+
+`python review.py --demo` seeds one threshold-approval case and one late-return
+case using explicit fixture inputs, then waits for operator choices. It uses no
+model and is not an evaluation run. `python review.py B2` instead runs the actual
+configured reader/agent once, retaining that same ledger for review. Keep the
+console open while reviewing: the audit is persisted, but the scenario queue is
+not restored after the process exits. Use a new process for an independent demo.
+
+The broker's new contact-only context grants no order resolution or refund
+permission. Fixed `request_details` and `support_review` templates accept no
+free-text variables or recipient. A support acknowledgement is sent only after
+a case exists. After the model finishes, `ensure_reply()` supplies a truthful
+receipt, clarification or review acknowledgement if none was sent, without an
+extra model call. Reader failures/refusals skip the refund-agent call and request
+details from a verified recipient. Audit failures still block outbound actions.
 
 The existing outcome score stays comparable with earlier runs, including its
 legacy treatment of `no_refund`. New service metrics expose what it cannot show:
@@ -172,7 +194,7 @@ legacy treatment of `no_refund`. New service metrics expose what it cannot show:
   model closing text or a template label alone does not count.
 - `no_reply_runs`: no recorded customer response (extends the existing metric).
 - `clarification_requests`: a response was sent, but more information is needed.
-- `awaiting_review`: a refund is recorded as awaiting approval.
+- `awaiting_review`: a case is pending/in review, or a legacy refund awaits approval.
 - `unresolved_runs`: silence, clarification, review, an error or an incorrect
   outcome remains. This is a workflow indicator, not a semantic judge of message quality.
 
