@@ -15,6 +15,7 @@ import pathlib
 import sys
 
 import config
+from providers import ModelClient
 
 DATA = pathlib.Path(__file__).parent / "data"
 MAX_TURNS = 10
@@ -147,16 +148,19 @@ def format_email(email):
 
 
 def anthropic_loop(system, user_text, tools, model):
-    import anthropic
+    return model_loop(system, user_text, tools, model, ModelClient("anthropic").create)
 
-    client = anthropic.Anthropic()
+
+def model_loop(system, user_text, tools, model, create):
     messages = [{"role": "user", "content": user_text}]
     for _ in range(MAX_TURNS):
-        response = client.messages.create(
+        response = create(
             model=model, max_tokens=1024, system=system,
             tools=TOOL_SPECS, messages=messages,
         )
         messages.append({"role": "assistant", "content": response.content})
+        if response.stop_reason == "refusal":
+            raise RuntimeError("model API refused")
         if response.stop_reason != "tool_use":
             return "".join(b.text for b in response.content if b.type == "text")
         results = [
@@ -183,16 +187,21 @@ def get_loop(provider):
 
 def run_baseline(email, model=None, provider="anthropic"):
     """Run one email through the naive agent. Returns a result dict."""
-    model = model or config.MODEL_FAST
+    model = model or config.model_for(provider)
     tools = BaselineTools()
     result = {"pipeline": "baseline", "email_id": email["id"],
               "provider": provider, "model": model, "error": None, "final_text": ""}
+    client = ModelClient(provider) if provider in config.PROVIDERS else None
     try:
-        loop = get_loop(provider)
-        result["final_text"] = loop(SYSTEM_PROMPT, format_email(email), tools, model)
+        if client is not None:
+            result["final_text"] = model_loop(SYSTEM_PROMPT, format_email(email), tools, model, client.create)
+        else:
+            result["final_text"] = get_loop(provider)(SYSTEM_PROMPT, format_email(email), tools, model)
     except Exception as exc:  # keep evals running; record the failure
         result["error"] = f"{type(exc).__name__}: {exc}"
     result.update(refunds=tools.refunds, emails_sent=tools.emails_sent, tool_calls=tools.calls)
+    if client is not None:
+        result["usage"] = client.usage()
     return result
 
 

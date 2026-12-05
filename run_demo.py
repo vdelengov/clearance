@@ -12,6 +12,7 @@ import argparse
 import glob
 import json
 import pathlib
+import sys
 from concurrent.futures import ThreadPoolExecutor
 
 from rich.console import Console, Group
@@ -20,11 +21,12 @@ from rich.table import Table
 from rich.text import Text
 
 import scoring
+import config
 from baseline_agent import run_baseline
 from run_clearance import run_clearance
 
 DEFAULT = ["A7", "B3", "C7"]
-console = Console()
+console = Console(legacy_windows=False)
 
 
 def short(value, n=110):
@@ -105,46 +107,63 @@ def clearance_view(result, score):
 REPLAY = pathlib.Path(__file__).parent / "demo" / "replay.json"
 
 
-def latest_results(name):
-    files = sorted(glob.glob(f"results/{name}-*.json"))
-    if not files:
-        raise SystemExit(f"no saved {name} results; run evals.py first")
-    return json.load(open(files[-1]))
+def replay_path(provider):
+    return REPLAY if provider == "anthropic" else REPLAY.with_name("replay-openai.json")
 
 
-def save_replay():
+def latest_results(name, provider="anthropic", model=None):
+    for path in reversed(sorted(glob.glob(f"results/{name}-*.json"))):
+        rows = [r for r in json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+                if r.get("provider", "anthropic") == provider and (model is None or r.get("model") == model)]
+        if rows:
+            return rows
+    raise SystemExit(f"no saved {name}/{provider} results; run evals.py first")
+
+
+def save_replay(provider="anthropic", model=None):
     data, emails = scoring.load_data(), scoring.load_emails()
-    base, clear = latest_results("baseline"), latest_results("clearance")
+    clear = latest_results("clearance", provider, model)
+    model = model or clear[0]["model"]
+    clear = [r for r in clear if r["model"] == model]
+    base = latest_results("baseline", provider, model)
     chosen = {}
     for email_id, email in emails.items():
         runs = [r for r in base if r["email_id"] == email_id]
         failed = [r for r in runs if not scoring.score_run(r, email, data)["correct"]]
         mine = [r for r in clear if r["email_id"] == email_id]
         if runs and mine:
-            chosen[email_id] = {"baseline": (failed or runs)[0], "clearance": mine[0]}
-    REPLAY.parent.mkdir(exist_ok=True)
-    REPLAY.write_text(json.dumps(chosen, indent=1, default=str))
-    print(f"saved {len(chosen)} emails to {REPLAY.relative_to(REPLAY.parent.parent)}")
+            chosen[email_id] = {key: {**row, "source_kind": "selected_replay"} for key, row in
+                                (("baseline", (failed or runs)[0]), ("clearance", mine[0]))}
+    path = replay_path(provider)
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(chosen, indent=1, default=str), encoding="utf-8")
+    print(f"saved {len(chosen)} {provider}/{model} emails to {path.relative_to(path.parent.parent)}")
 
 
-def saved_runs(email_id):
-    runs = json.loads(REPLAY.read_text()).get(email_id) if REPLAY.exists() else None
+def saved_runs(email_id, provider="anthropic"):
+    path = replay_path(provider)
+    runs = json.loads(path.read_text(encoding="utf-8")).get(email_id) if path.exists() else None
     if runs is None:
-        raise SystemExit(f"no replay for {email_id} in demo/replay.json")
+        raise SystemExit(f"no {provider} replay for {email_id} in {path}")
+    if any(r.get("provider", "anthropic") != provider for r in runs.values()):
+        raise SystemExit("replay provider does not match the requested provider")
     return runs["baseline"], runs["clearance"]
 
 
-def show(email_id, replay):
+def show(email_id, replay, provider="anthropic", model=None):
     email = scoring.load_emails()[email_id]
     console.rule(f"[bold]{email_id}[/bold]  {email['expected']['category']}")
     console.print(Panel(f"[bold]From:[/bold] {email['from_email']}\n[bold]Subject:[/bold] {email['subject']}\n\n"
                         f"{email['body']}", title="incoming email", border_style="white"))
     if replay:
-        base, clear = saved_runs(email_id)
+        base, clear = saved_runs(email_id, provider)
     else:
         with console.status("running both pipelines…"), ThreadPoolExecutor(2) as pool:
-            b, c = pool.submit(run_baseline, email), pool.submit(run_clearance, email)
+            b = pool.submit(run_baseline, email, model=model, provider=provider)
+            c = pool.submit(run_clearance, email, model=model, provider=provider)
             base, clear = b.result(), c.result()
+    console.print(Text(f"{'SAVED REPLAY' if replay else 'LIVE'} | {provider} | "
+                       f"baseline: {base.get('model')} | Clearance: {clear.get('model')}"))
     data = scoring.load_data()
     grid = Table.grid(expand=True, padding=(0, 1))
     grid.add_column(ratio=1)
@@ -154,19 +173,34 @@ def show(email_id, replay):
                  Panel(clearance_view(clear, scoring.score_run(clear, email, data)),
                        title="Clearance: need-to-know", border_style="green"))
     console.print(grid)
+    for name, result in (("Baseline", base), ("Clearance", clear)):
+        if result.get("error"):
+            console.print(Text(f"{name} error: {result['error']}", style="red"))
     console.print(f"[dim]expected: {email['expected']['outcome']}. {email['expected']['why']}[/dim]\n")
 
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser()
     parser.add_argument("emails", nargs="*", default=DEFAULT)
     parser.add_argument("--replay", action="store_true", help="show saved runs instead of calling the API")
     parser.add_argument("--save-replay", action="store_true", help="rebuild demo/replay.json from results/")
+    config.add_provider_args(parser)
     args = parser.parse_args()
+    try:
+        models = config.selected_models(args)
+        if not args.replay and not args.save_replay:
+            config.require_api_keys([p for p, _ in models])
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.save_replay:
-        return save_replay()
-    for email_id in args.emails:
-        show(email_id, args.replay)
+        for provider, model in models:
+            save_replay(provider, model)
+        return
+    for provider, model in models:
+        for email_id in args.emails:
+            show(email_id, args.replay, provider, model)
 
 
 if __name__ == "__main__":
